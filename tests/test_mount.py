@@ -257,7 +257,7 @@ class TestMountFSCwdState:
 
     def test_a_base_virtualfs_shares_it(self):
         state: dict = {}
-        base = VirtualFS(state)
+        base = VirtualFS(state, persist_cwd=True)
         base.write("/app/main.py", b"print('hi')")
         fs = MountFS(base, {"/chapters": _make_mount()}, state=state)
         fs.chdir("/app")

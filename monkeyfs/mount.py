@@ -195,9 +195,9 @@ class MountFS:
 
     By default the working directory lives in memory and starts at
     ``/``. Give ``state`` to keep it in a mapping instead, under
-    :attr:`CWD_KEY`, read on every use: hand the composition its base
-    ``VirtualFS``'s state and the two share one working directory,
-    persisted wherever that state is. The path stored is the one the
+    :attr:`CWD_KEY`, read on every use: hand the composition the state of
+    a base ``VirtualFS`` made with ``persist_cwd=True`` and the two share
+    one working directory, persisted wherever that state is. The path stored is the one the
     composition names, so it may lie inside a mount, where the base has
     no such directory.
     """

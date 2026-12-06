@@ -56,6 +56,8 @@ vfs.exists("file.txt")        # True
 vfs.list("/")                  # ["file.txt"]
 ```
 
+**Working directory:** a `VirtualFS` keeps its working directory in memory, starting at `/`, so the state holds files and their metadata and nothing else. `VirtualFS(state, persist_cwd=True)` keeps it in the state instead, under `VirtualFS.CWD_KEY` (`"__vfs_cwd__"`), read on every use, so it is saved, versioned and shared wherever the state is. Without `persist_cwd`, a key the state already holds there is ignored. Up to 0.2.10 every `VirtualFS` kept it in the state.
+
 **Directory model:** Directories can be created explicitly with `mkdir()` or implicitly -- any file path like `a/b/file.txt` makes `a/` and `a/b/` visible to `isdir()`, `list()`, and `exists()`. The direct `vfs.write()` method auto-creates parent directories for convenience; patched `open()` does not (raises `FileNotFoundError` on missing parents, matching POSIX). `rmdir()` follows POSIX semantics -- fails on non-empty directories regardless of how they were created.
 
 **An implicit directory exists like any other.** `mkdir(path)` and `makedirs(path, exist_ok=False)` raise `FileExistsError(EEXIST)` for anything `isdir()` reports true for, whether it was created by `mkdir()` or is there only because a file path passes through it. The two are not distinguishable through this interface -- `isdir()`, `list()` and `exists()` all answer the same for both -- so a caller that asked to be told about a directory that is already there is told. `exist_ok=True`, the default on `makedirs()`, is silent either way.
@@ -151,7 +153,7 @@ fs.write("/chapters/x.md", b"no")  # PermissionError (read-only mount)
 
 **CWD:** MountFS maintains its own working directory (default `"/"`). Relative paths are resolved against it before routing, and the filesystem that owns a path is handed it absolute, so a backend's own working directory never changes what a path names.
 
-**`state`** keeps that working directory in a mapping instead of in memory, under `MountFS.CWD_KEY`, and reads it on every use. The key is the one `VirtualFS` keeps its own under (`"__vfs_cwd__"`), so a composition handed its base `VirtualFS`'s state shares one working directory with it, persisted wherever that state is, and a change to the mapping from outside moves it. The path stored is the composition's, so it may lie inside a mount, a directory the base itself does not have. `chdir()` writes it only after the directory checks out.
+**`state`** keeps that working directory in a mapping instead of in memory, under `MountFS.CWD_KEY`, and reads it on every use. The key is the one a `VirtualFS` made with `persist_cwd=True` keeps its own under (`"__vfs_cwd__"`), so a composition handed such a base's state shares one working directory with it, persisted wherever that state is, and a change to the mapping from outside moves it. The path stored is the composition's, so it may lie inside a mount, a directory the base itself does not have. `chdir()` writes it only after the directory checks out.
 
 ```python
 state = {}

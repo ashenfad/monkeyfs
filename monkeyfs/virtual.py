@@ -150,6 +150,8 @@ class VirtualFS:
         self,
         state: MutableMapping[str, bytes] | None = None,
         max_size_mb: int | None = None,
+        *,
+        persist_cwd: bool = False,
     ):
         """Initialize virtual filesystem backed by state.
 
@@ -162,8 +164,16 @@ class VirtualFS:
                 trip instead of one per key.
             max_size_mb: Maximum total size of all files in megabytes.
                 None means unlimited.
+            persist_cwd: Keep the working directory in ``state``, under
+                :attr:`CWD_KEY` and read on every use, so it is saved,
+                versioned and shared wherever the state is. False, the
+                default, keeps it in memory, starting at ``/``: the state
+                holds files and their metadata and nothing else, and a
+                ``CWD_KEY`` the state already holds is ignored.
         """
         self._state = _HostState(state if state is not None else {})
+        self._persist_cwd = persist_cwd
+        self._cwd = "/"
         self._dir_cache: set[str] | None = None
         # Rows read so far, keyed by canonical path. A None value is a
         # cached miss: no row, and no legacy table entry either.
@@ -202,6 +212,8 @@ class VirtualFS:
         Returns:
             Current working directory path (defaults to "/").
         """
+        if not self._persist_cwd:
+            return self._cwd
         return self._state.get(self.CWD_KEY) or "/"
 
     def chdir(self, path: str) -> None:
@@ -218,7 +230,10 @@ class VirtualFS:
         absolute = "/" + resolved.lstrip("/")
         if not self.isdir(absolute):
             raise FileNotFoundError(f"No such directory: '{path}'")
-        self._state[self.CWD_KEY] = absolute
+        if self._persist_cwd:
+            self._state[self.CWD_KEY] = absolute
+        else:
+            self._cwd = absolute
 
     def glob(self, pattern: str) -> list[str]:
         """Paths matching a glob pattern, by path segment.
