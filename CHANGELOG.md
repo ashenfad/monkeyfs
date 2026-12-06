@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Breaking: a `VirtualFS` keeps its working directory in memory** (ashenfad/nontainer#381). It starts at `/`, and `chdir()` writes nothing to the state, so the state holds files and metadata only. `VirtualFS(state, persist_cwd=True)` keeps it in the state under `CWD_KEY`, as every `VirtualFS` did before.
+
 ## [0.2.10] - 2026-11-05
 
 ### Added
