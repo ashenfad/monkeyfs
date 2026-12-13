@@ -92,6 +92,14 @@ class _HostState(MutableMapping):
         return suspended
 
 
+class _WriteWatch:
+    """Shared by handles opened since the last mutation of one path."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.users = 0
+
+
 class VirtualFS:
     """State-backed virtual filesystem with metadata tracking.
 
@@ -188,14 +196,43 @@ class VirtualFS:
         )
         self._current_size: int | None = None  # Lazy-computed from metadata
 
+        # Never retain a file object here. It must be able to finalize even
+        # when it belongs to a cycle, after Python has cleared weakrefs.
+        self._writes: dict[str, _WriteWatch] = {}
+
+    def _watch_write(self, path: str) -> _WriteWatch:
+        key = self._canonical_path(path)
+        watch = self._writes.get(key)
+        if watch is None:
+            watch = self._writes[key] = _WriteWatch(key)
+        watch.users += 1
+        return watch
+
+    def _unwatch_write(self, watch: _WriteWatch) -> bool:
+        """Drop a handle and tell its finalizer if the path is still current."""
+        watch.users -= 1
+        if self._writes.get(watch.path) is not watch:
+            return False
+        if not watch.users:
+            del self._writes[watch.path]
+        return True
+
+    def _forget_tree(self, path: str) -> None:
+        # Include pending creates which have no backing blob to move.
+        for name in list(self._writes):
+            if name == path or name.startswith(path + "/"):
+                self._writes.pop(name, None)
+
     def invalidate(self) -> None:
         """Drop all lazy caches so subsequent reads hit the state backend.
 
         Call this after the backing state has been mutated externally
         (e.g. a versioned store rolled back or reset underneath this
         instance). The VirtualFS itself invalidates on writes made
-        through it; it cannot see writes made around it.
+        through it; it cannot see writes made around it. Pending implicit
+        saves are retired as well, since any path may have changed.
         """
+        self._writes.clear()
         self._dir_cache = None
         self._meta_cache = {}
         self._all_meta = None
@@ -876,6 +913,7 @@ class VirtualFS:
 
         # Write content
         self._state[key] = content
+        self._writes.pop(normalized, None)
 
         # Update metadata
         self._update_file_metadata(path, len(content), is_new)
@@ -949,6 +987,8 @@ class VirtualFS:
             key = self._encode_path(path)
             is_new = key not in self._state
             self._state[key] = content
+            if self._writes:
+                self._writes.pop(self._canonical_path(path), None)
             self._update_file_metadata(path, len(content), is_new)
 
         # Invalidate caches
@@ -1186,6 +1226,8 @@ class VirtualFS:
         if key not in self._state:
             raise FileNotFoundError(path)
         del self._state[key]
+        if self._writes:
+            self._writes.pop(self._canonical_path(path), None)
 
         # The row goes with the blob; a legacy table entry for the same
         # path must not survive its file either.
@@ -1210,6 +1252,8 @@ class VirtualFS:
             if key not in self._state:
                 raise FileNotFoundError(path)
             del self._state[key]
+            if self._writes:
+                self._writes.pop(self._canonical_path(path), None)
 
         # One row removed per path, matching the blobs just deleted
         for path in paths:
@@ -1340,6 +1384,7 @@ class VirtualFS:
 
         # Remove the directory's row
         self._meta_drop(normalized)
+        self._forget_tree(normalized)
         self._dir_cache = None
 
     def rename(self, src: str, dst: str) -> None:
@@ -1430,6 +1475,8 @@ class VirtualFS:
 
         else:
             # Directory rename — move all children
+            self._forget_tree(src_norm)
+            self._forget_tree(dst_norm)
             src_prefix = src_norm.rstrip("/") + "/"
 
             # Collect all files under src

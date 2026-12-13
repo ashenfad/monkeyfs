@@ -304,7 +304,7 @@ class VirtualFile:
         self._fs = fs
         self._path = path
         self._mode = mode
-        self._closed = False
+        self._closed = True  # A failed open has nothing to finalize.
         # (filesystem, absolute path) the patched open() went through.
         self._route: tuple[Any, str] | None = None
 
@@ -334,6 +334,14 @@ class VirtualFile:
         # Read/update starts at the beginning; append starts at the end.
         if "r" in mode:
             self._buffer.seek(0)
+
+        # VirtualFS can detect mutations without reading the old contents.
+        # Bind the destination now, before a possible change of directory.
+        self._watch = None
+        if hasattr(type(fs), "_watch_write"):
+            self._watch = fs._watch_write(path)
+            self._path = fs._absolute(self._watch.path)
+        self._closed = False
 
     def write(self, data: str | bytes) -> int:
         """Write data to the buffer.
@@ -451,7 +459,7 @@ class VirtualFile:
         """The size the file will have when saved, for ``os.fstat``."""
         return len(self._content())
 
-    def _sync(self) -> None:
+    def _sync(self, *, closing: bool = False) -> None:
         """Save the buffer if it has changed, keeping the file open."""
         if self._dirty:
             # Through the filesystem's own write(), so that whatever
@@ -459,6 +467,10 @@ class VirtualFile:
             # update it.
             self._fs.write(self._path, self._content())
             self._dirty = False
+            if self._watch is not None and not closing:
+                # fsync advanced the path. Later edits start from this save.
+                self._fs._unwatch_write(self._watch)
+                self._watch = self._fs._watch_write(self._path)
 
     def close(self) -> None:
         """Close the file and persist content through the filesystem's write()."""
@@ -466,7 +478,7 @@ class VirtualFile:
             return
 
         try:
-            self._sync()
+            self._sync(closing=True)
         except BaseException:
             # The caller has been told about this content; a finalizer
             # that fails to save it again has nothing new to report,
@@ -474,6 +486,9 @@ class VirtualFile:
             self._close_raised = True
             raise
 
+        if self._watch is not None:
+            self._fs._unwatch_write(self._watch)
+            self._watch = None
         self._closed = True
         _release_fileno(self)
 
@@ -504,6 +519,16 @@ class VirtualFile:
         """
         if getattr(self, "_closed", True):
             return
+        # An unclosed handle can be retained by a traceback until long
+        # after a later write or deletion. Only an explicit close may
+        # overwrite an intervening change.
+        stale = False
+        if self._watch is not None:
+            current = self._fs._unwatch_write(self._watch)
+            self._watch = None
+            if self._dirty and not current:
+                stale = True
+                self._dirty = False
         reported = getattr(self, "_close_raised", False)
         try:
             self.close()
@@ -512,9 +537,11 @@ class VirtualFile:
                 return
             raise _lost_write(self._path, e) from e
         try:
+            action = (
+                "discarded stale buffer" if stale else "closed at garbage collection"
+            )
             _warn(
-                f"unclosed file {self._path!r}; buffered content was "
-                "persisted at garbage collection",
+                f"unclosed file {self._path!r}: {action}",
                 _ResourceWarning,
                 stacklevel=2,
                 source=self,

@@ -283,3 +283,128 @@ class TestVirtualFSInvalidate:
         vfs = VirtualFS({})
         vfs.invalidate()
         assert vfs.list("/") == []
+
+
+class TestDelayedWrite:
+    @pytest.mark.parametrize("mode", ["w", "wb", "a", "r+", "x"])
+    def test_finalization_preserves_later_edit(self, mode):
+        fs = VirtualFS({})
+        fs.makedirs("/d")
+        if mode != "x":
+            fs.write("/d/file", b"initial")
+        fs.chdir("/d")
+        f = fs.open("./file", mode)
+        if mode != "w":  # A failed truncating open may have an empty buffer.
+            f.write(b"old" if mode == "wb" else "old")
+
+        cycle = [f]
+        cycle.append(cycle)
+        del f
+        fs.chdir("/")
+        fs.write("/d/file", b"new")
+        with pytest.warns(ResourceWarning, match="discarded stale buffer"):
+            del cycle
+            gc.collect()
+        assert not fs.exists("/file")
+        assert fs.read("/d/file") == b"new"
+
+    def test_rename_retires_both_names(self):
+        fs = VirtualFS({})
+        fs.write("source", b"original")
+        a = fs.open("source", "w")
+        b = fs.open("target", "w")
+        fs.rename("source", "target")
+        del a, b
+        gc.collect()
+        assert fs.read("target") == b"original"
+        assert not fs.exists("source")
+
+    def test_failed_batch_does_not_suppress_pending_write(self):
+        fs = VirtualFS({})
+        f = fs.open("a", "w")
+        f.write("pending")
+        with pytest.raises(NotADirectoryError):
+            fs.write_many({"a": b"no", "a/b": b"conflict"})
+        del f
+        gc.collect()
+        assert fs.read("a") == b"pending"
+
+    def test_direct_mutations_invalidate_independently(self):
+        fs = VirtualFS({})
+        for path in ["batch", "single", "multiple"]:
+            fs.write(path, b"before")
+        handles = [fs.open(path, "w") for path in ["batch", "single", "multiple"]]
+        fs.write_many({"batch": b"after"})
+        fs.remove("single")
+        fs.remove_many(["multiple"])
+        handles.clear()
+        gc.collect()
+        assert fs.read("batch") == b"after"
+        assert not fs.exists("single") and not fs.exists("multiple")
+
+    def test_directory_move_retires_pending_source_and_destination(self):
+        fs = VirtualFS({})
+        fs.write("/src/file", b"moved")
+        fs.mkdir("/dst")
+        old = fs.open("/src/pending", "w")
+        new = fs.open("/dst/file", "w")
+        fs.rename("/src", "/dst")
+        del old, new
+        gc.collect()
+        assert not fs.exists("/src")
+        assert fs.read("/dst/file") == b"moved"
+
+    def test_explicit_close_after_replacement_still_saves(self):
+        fs = VirtualFS({})
+        a = fs.open("/file", "w")
+        b = fs.open("/file", "w")
+        fs.write("/file", b"changed")
+        a.write("explicit")
+        a.close()
+        del b
+        gc.collect()
+        assert fs.read("/file") == b"explicit"
+
+    def test_peer_close_and_fsync(self):
+        fs = VirtualFS({})
+        a = fs.open("/file", "w")
+        b = fs.open("/file", "w")
+        b.write("current")
+        b._sync()
+        b.write("!")
+        del a
+        gc.collect()
+        assert fs.read("/file") == b"current"
+        del b
+        gc.collect()
+        assert fs.read("/file") == b"current!"
+        assert not fs._writes
+
+    def test_unrelated_write_and_chdir_preserve_implicit_save(self):
+        fs = VirtualFS({})
+        fs.makedirs("/here")
+        fs.chdir("/here")
+        f = fs.open("file", "w")
+        f.write("here")
+        fs.chdir("/")
+        fs.write("/file", b"elsewhere")
+        del f
+        gc.collect()
+        assert fs.read("/here/file") == b"here"
+        assert fs.read("/file") == b"elsewhere"
+
+    def test_reset_discards_pending_implicit_writes(self):
+        fs = VirtualFS({})
+        f = fs.open("/file", "w")
+        fs.invalidate()
+        del f
+        gc.collect()
+        assert not fs.exists("/file")
+
+    def test_clean_closes_release_watches(self):
+        fs = VirtualFS({})
+        fs.write("/file", b"initial")
+        for _ in range(10):
+            with fs.open("/file", "r+"):
+                pass
+        assert not fs._writes
