@@ -437,6 +437,7 @@ READING_METHODS = {
     "path_for_metadata_key",
     "read",
     "read_many",
+    "stat_many",
     "readlink",
     "realpath",
     "resolve_path",
