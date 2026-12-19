@@ -8,6 +8,7 @@ import io
 import json
 import os
 from collections.abc import Iterable, Iterator, MutableMapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -183,8 +184,8 @@ class VirtualFS:
         self._persist_cwd = persist_cwd
         self._cwd = "/"
         self._dir_cache: set[str] | None = None
-        # Rows read so far, keyed by canonical path. A None value is a
-        # cached miss: no row, and no legacy table entry either.
+        # Rows read so far, keyed by canonical path. Only batch validation
+        # keeps misses (None), and only until the batch has been checked.
         self._meta_cache: dict[str, FileMetadata | None] = {}
         # Every path's metadata, built by one full scan of the state.
         # None until something needs the whole set.
@@ -465,19 +466,51 @@ class VirtualFS:
         if canonical in self._meta_cache:
             return self._meta_cache[canonical]
 
-        raw = self._state.get(self._row_key(canonical))
-        meta: FileMetadata | None = None
+        meta = self._row_or_legacy(canonical, self._state.get(self._row_key(canonical)))
+        # Arbitrary existence probes must not grow the cache with misses.
+        if meta is not None:
+            self._meta_cache[canonical] = meta
+        return meta
+
+    def _row_or_legacy(self, canonical: str, raw: Any) -> FileMetadata | None:
         if raw is not None:
             try:
-                fields = json.loads(raw)
-                meta = FileMetadata(**fields)
+                return FileMetadata(**json.loads(raw))
             except (TypeError, ValueError):
-                meta = None
-        if meta is None:
-            meta = self._legacy().get(canonical)
+                pass
+        return self._legacy().get(canonical)
 
-        self._meta_cache[canonical] = meta
-        return meta
+    @contextmanager
+    def _batch_metadata(self, batch: set[str]) -> Iterator[None]:
+        """Read the rows write_many may check in one trip to a batching state."""
+        if (
+            len(batch) < 2
+            or self._all_meta is not None
+            or not callable(getattr(self._state, "get_many", None))
+        ):
+            yield
+            return
+
+        paths = set(batch)
+        for path in batch:
+            parent = path.rpartition("/")[0]
+            while parent and parent not in paths:
+                paths.add(parent)
+                parent = parent.rpartition("/")[0]
+        paths.discard("/")
+        paths.difference_update(self._meta_cache)
+        keys = {path: self._row_key(path) for path in paths}
+        found = self._read_many(list(keys.values()))
+        try:
+            for path, key in keys.items():
+                self._meta_cache[path] = self._row_or_legacy(path, found.get(key))
+            yield
+        finally:
+            # Missing rows can be shared across the batch. Discard misses
+            # as soon as validation ends, including on a rejected batch.
+            for path in paths:
+                if self._meta_cache.get(path) is None:
+                    self._meta_cache.pop(path, None)
 
     def _meta_get(self, path: str) -> FileMetadata | None:
         """Metadata for a caller-supplied path, tolerating legacy rows.
@@ -511,7 +544,7 @@ class VirtualFS:
         key = self._row_key(canonical)
         if key in self._state:
             del self._state[key]
-        self._meta_cache[canonical] = None
+        self._meta_cache.pop(canonical, None)
         if self._all_meta is not None:
             self._all_meta.pop(canonical, None)
 
@@ -956,16 +989,17 @@ class VirtualFS:
         # none may be a directory already, none may sit below a file, and
         # none may sit below another path the batch writes as a file.
         batch = {self._canonical_path(path) for path in files}
-        for normalized in batch:
-            self._refuse_file_at(normalized)
-            parts = normalized.split("/")
-            for depth in range(len(parts) - 1, 0, -1):
-                if "/".join(parts[:depth]) in batch:
-                    raise NotADirectoryError(
-                        errno.ENOTDIR,
-                        os.strerror(errno.ENOTDIR),
-                        self._absolute(normalized),
-                    )
+        with self._batch_metadata(batch):
+            for normalized in batch:
+                self._refuse_file_at(normalized)
+                parts = normalized.split("/")
+                for depth in range(len(parts) - 1, 0, -1):
+                    if "/".join(parts[:depth]) in batch:
+                        raise NotADirectoryError(
+                            errno.ENOTDIR,
+                            os.strerror(errno.ENOTDIR),
+                            self._absolute(normalized),
+                        )
 
         # Check combined size limit before writing any files
         if self._max_size_bytes is not None:
@@ -1084,24 +1118,7 @@ class VirtualFS:
         Returns:
             True if path exists, False otherwise.
         """
-        # Check for exact file match
-        key = self._encode_path(path)
-        if key in self._state:
-            return True
-
-        # Check for an explicit directory row. Existence probes land on
-        # paths that hold nothing, so this reads the whole set rather than
-        # caching a miss per path asked about.
-        normalized = self._canonical_path(path)
-        meta = self._meta_all().get(normalized)
-        if meta is not None and meta.is_dir:
-            return True
-
-        # Check for implicit directory match (backward compat)
-        if normalized == "/":
-            normalized = ""
-        cache = self._ensure_dir_cache()
-        return normalized in cache or (normalized + "/") in cache
+        return self.isfile(path) or self.isdir(path)
 
     def isfile(self, path: str) -> bool:
         """Check if path is a file.
@@ -1133,12 +1150,16 @@ class VirtualFS:
         if normalized in ("", "/"):
             return True
 
-        # Check for an explicit directory row. Like exists(), this is asked
-        # about paths that hold nothing, so it reads the whole set rather
-        # than caching a miss per path asked about.
-        meta = self._meta_all().get(normalized)
-        if meta is not None and meta.is_dir:
-            return True
+        # A path cannot be both a file and a directory. Either kind of
+        # row answers the question without enumerating its siblings.
+        meta = self._meta_at(normalized)
+        if meta is not None:
+            if meta.is_dir:
+                return True
+            # A legacy file entry can be relative to an old CWD. Without
+            # its blob here it cannot rule out an implicit directory.
+            if not self._legacy_table or self.isfile(path):
+                return False
 
         # Fall back to implicit detection (for backward compatibility)
         cache = self._ensure_dir_cache()
