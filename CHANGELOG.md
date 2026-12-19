@@ -5,10 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-19
 
 ### Added
-- `VirtualFS` stores a SHA-256 digest of the file bytes on write. `stat_many(paths)` reads selected metadata rows without fetching file contents. Older rows remain readable with `sha256=None`. Upgrade readers before writing the new format.
+- `VirtualFS` stores a SHA-256 digest of the file bytes on write. `stat_many(paths)` reads selected metadata rows without fetching file contents (#68).
+
+### Storage compatibility
+- Upgrade all readers before writing the new format. Older readers may ignore rows containing `sha256`. Existing files remain readable with `sha256=None` until rewritten.
 
 ## [0.3.3] - 2026-12-19
 
