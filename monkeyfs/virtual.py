@@ -918,8 +918,9 @@ class VirtualFS:
         # Update metadata
         self._update_file_metadata(path, len(content), is_new)
 
-        # Invalidate caches
-        self._dir_cache = None
+        # Overwriting a file preserves all implicit parent directories.
+        if is_new:
+            self._dir_cache = None
         self._current_size = None  # Will be recomputed on next access
 
     def write_many(self, files: dict[str, bytes]) -> None:
