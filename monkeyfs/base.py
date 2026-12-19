@@ -20,12 +20,14 @@ class FileMetadata:
         created_at: ISO 8601 timestamp when file was created (UTC).
         modified_at: ISO 8601 timestamp when file was last modified (UTC).
         is_dir: True if this is a directory, False for files.
+        sha256: Lowercase hex digest of file bytes, or None if unavailable.
     """
 
     size: int
     created_at: str
     modified_at: str
     is_dir: bool = False
+    sha256: str | None = None
 
     # os.stat_result-compatible properties — allows FileMetadata to be
     # returned directly from stat() when used with sandtrap's os.stat() patch.
@@ -169,6 +171,7 @@ DIRECT_READ_METHODS = frozenset(
         "lexists",
         "list_detailed",
         "read_many",
+        "stat_many",
     }
 )
 DIRECT_WRITE_METHODS = frozenset({"remove_many", "write_many"})

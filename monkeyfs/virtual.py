@@ -9,7 +9,9 @@ import json
 import os
 from collections.abc import Iterable, Iterator, MutableMapping
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Any
 
 from ._globbing import glob_from_list, segments_match
@@ -407,6 +409,7 @@ class VirtualFS:
             "created_at": meta.created_at,
             "modified_at": meta.modified_at,
             "is_dir": meta.is_dir,
+            **({"sha256": meta.sha256} if meta.sha256 is not None else {}),
         }
 
     def _legacy(self) -> dict[str, FileMetadata]:
@@ -481,10 +484,12 @@ class VirtualFS:
         return self._legacy().get(canonical)
 
     @contextmanager
-    def _batch_metadata(self, batch: set[str]) -> Iterator[None]:
-        """Read the rows write_many may check in one trip to a batching state."""
+    def _batch_metadata(
+        self, batch: set[str], *, parents: bool = False
+    ) -> Iterator[None]:
+        """Prefetch requested rows, including ancestors for write validation."""
         if (
-            len(batch) < 2
+            (parents and len(batch) < 2)
             or self._all_meta is not None
             or not callable(getattr(self._state, "get_many", None))
         ):
@@ -492,12 +497,13 @@ class VirtualFS:
             return
 
         paths = set(batch)
-        for path in batch:
-            parent = path.rpartition("/")[0]
-            while parent and parent not in paths:
-                paths.add(parent)
-                parent = parent.rpartition("/")[0]
-        paths.discard("/")
+        if parents:
+            for path in batch:
+                parent = path.rpartition("/")[0]
+                while parent and parent not in paths:
+                    paths.add(parent)
+                    parent = parent.rpartition("/")[0]
+            paths.discard("/")
         paths.difference_update(self._meta_cache)
         keys = {path: self._row_key(path) for path in paths}
         found = self._read_many(list(keys.values()))
@@ -657,12 +663,12 @@ class VirtualFS:
                 f"{self._max_size_bytes / 1024 / 1024:.1f}MB"
             )
 
-    def _update_file_metadata(self, path: str, size: int, is_new: bool) -> None:
+    def _update_file_metadata(self, path: str, content: bytes, is_new: bool) -> None:
         """Update metadata for a file (create or modify).
 
         Args:
             path: File path (relative or absolute).
-            size: File size in bytes.
+            content: Complete file bytes after this write.
             is_new: True if this is a new file, False if modifying existing.
         """
         now = self._now_iso()
@@ -670,7 +676,8 @@ class VirtualFS:
         self._meta_set(
             path,
             FileMetadata(
-                size=size,
+                size=len(content),
+                sha256=sha256(content).hexdigest(),
                 created_at=existing.created_at if existing is not None else now,
                 modified_at=now,
             ),
@@ -949,7 +956,7 @@ class VirtualFS:
         self._writes.pop(normalized, None)
 
         # Update metadata
-        self._update_file_metadata(path, len(content), is_new)
+        self._update_file_metadata(path, content, is_new)
 
         # Overwriting a file preserves all implicit parent directories.
         if is_new:
@@ -989,7 +996,7 @@ class VirtualFS:
         # none may be a directory already, none may sit below a file, and
         # none may sit below another path the batch writes as a file.
         batch = {self._canonical_path(path) for path in files}
-        with self._batch_metadata(batch):
+        with self._batch_metadata(batch, parents=True):
             for normalized in batch:
                 self._refuse_file_at(normalized)
                 parts = normalized.split("/")
@@ -1024,7 +1031,7 @@ class VirtualFS:
             self._state[key] = content
             if self._writes:
                 self._writes.pop(self._canonical_path(path), None)
-            self._update_file_metadata(path, len(content), is_new)
+            self._update_file_metadata(path, content, is_new)
 
         # Invalidate caches
         self._dir_cache = None
@@ -1486,11 +1493,7 @@ class VirtualFS:
                 if dst_meta is not None:
                     self._meta_put(
                         dst_norm,
-                        FileMetadata(
-                            size=dst_meta.size,
-                            created_at=src_meta.created_at,
-                            modified_at=dst_meta.modified_at,
-                        ),
+                        replace(dst_meta, created_at=src_meta.created_at),
                     )
 
             self.remove(src)
@@ -1575,12 +1578,30 @@ class VirtualFS:
         meta = self._meta_get(src)
         self.write(dst, content)
         if meta is not None:
-            self._meta_set(dst, meta)
+            self._meta_set(
+                dst,
+                replace(
+                    self.stat(dst),
+                    created_at=meta.created_at,
+                    modified_at=meta.modified_at,
+                ),
+            )
 
     def truncate(self, path: str, length: int) -> None:
         """Truncate file to given length."""
         content = self.read(path)
         self.write(path, content[:length])
+
+    def stat_many(self, paths: Iterable[str]) -> dict[str, FileMetadata]:
+        """Return stored metadata keyed by the supplied path spellings.
+
+        Batch the selected rows when the state supports get_many. Never
+        read file contents or enumerate the tree. Omit paths without
+        stored metadata, including implicit directories and missing paths.
+        """
+        wanted = dict.fromkeys(paths)
+        with self._batch_metadata({self._canonical_path(p) for p in wanted}):
+            return {p: meta for p in wanted if (meta := self._meta_get(p)) is not None}
 
     def stat(self, path: str) -> FileMetadata:
         """Get metadata for a specific file or directory.
@@ -1644,12 +1665,7 @@ class VirtualFS:
             mtime = self._now_iso()
 
         if old is not None:
-            updated = FileMetadata(
-                size=old.size,
-                created_at=old.created_at,
-                modified_at=mtime,
-                is_dir=old.is_dir,
-            )
+            updated = replace(old, modified_at=mtime)
         else:
             updated = FileMetadata(
                 size=0,

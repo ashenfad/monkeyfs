@@ -256,6 +256,7 @@ glob(pattern) -> list[str]
 list_detailed(path=".", recursive=False) -> list[FileInfo]
 lexists(path) -> bool                       # os.path.lexists routes to exists()
 get_metadata_snapshot() -> dict[str, FileMetadata]
+stat_many(paths) -> dict[str, FileMetadata]  # stored rows only
 invalidate() -> None
 read_many(paths) -> dict[str, bytes]      # files only; one get_many on VirtualFS
 write_many(files) -> None
@@ -274,7 +275,11 @@ The two protocols are the same sixteen methods with the same signatures, ranged 
 
 ### `FileMetadata`
 
-Dataclass returned by `stat()`. Fields: `size`, `created_at`, `modified_at`, `is_dir`. Also exposes `os.stat_result`-compatible properties (`st_size`, `st_mode`, `st_mtime`, etc.).
+Dataclass returned by `stat()`. Fields: `size`, `created_at`, `modified_at`, `is_dir`, `sha256`. Also exposes `os.stat_result`-compatible properties (`st_size`, `st_mode`, `st_mtime`, etc.).
+
+`VirtualFS` records the lowercase SHA-256 hex digest of the complete file bytes on every write, including appends and batch writes. Directories, older files and backends without digests return `None`. Reading old rows leaves them untouched. Upgrade readers before writing new rows because older versions may ignore rows containing `sha256`.
+
+`stat_many(paths)` returns stored rows under the original path spellings. It omits missing rows and implicit directories. It batches uncached rows via `get_many` when available and never fetches file contents or lists the tree. `MountFS` skips synthetic directories and backends without this method. A missing row alone cannot establish whether a file exists.
 
 ### `FileInfo`
 

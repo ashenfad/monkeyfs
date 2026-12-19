@@ -695,7 +695,9 @@ class MountFS:
             if drop is not None:
                 drop()
 
-    def read_many(self, paths: Iterable[str]) -> dict[str, bytes]:
+    def _groups(
+        self, paths: Iterable[str]
+    ) -> Iterable[tuple[Any, dict[str, list[str]]]]:
         # Group by filesystem, so each one answers its share in one call
         groups: dict[int, tuple[Any, dict[str, list[str]]]] = {}
         for path in paths:
@@ -709,8 +711,26 @@ class MountFS:
             if key not in groups:
                 groups[key] = (fs, {})
             groups[key][1].setdefault(inner, []).append(path)
+        return groups.values()
+
+    def stat_many(self, paths: Iterable[str]) -> dict[str, FileMetadata]:
+        """Forward stored metadata lookups to backends that provide them.
+
+        Omit synthetic directories and backends without stat_many, since
+        ordinary stat can materialize file contents.
+        """
+        found: dict[str, FileMetadata] = {}
+        for fs, inner_paths in self._groups(paths):
+            batch = getattr(fs, "stat_many", None)
+            if callable(batch):
+                for inner, meta in batch(list(inner_paths)).items():
+                    for path in inner_paths[inner]:
+                        found[path] = meta
+        return found
+
+    def read_many(self, paths: Iterable[str]) -> dict[str, bytes]:
         found: dict[str, bytes] = {}
-        for fs, inner_paths in groups.values():
+        for fs, inner_paths in self._groups(paths):
             for inner, content in _read_many(fs, list(inner_paths)).items():
                 for path in inner_paths[inner]:
                     found[path] = content
