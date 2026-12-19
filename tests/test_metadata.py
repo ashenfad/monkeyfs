@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from monkeyfs import VirtualFS
 
 
@@ -717,6 +719,11 @@ class BatchingState(dict):
         super().__init__(*args, **kwargs)
         self.gets: list[str] = []
         self.batches: list[tuple[str, ...]] = []
+        self.scans = 0
+
+    def keys(self):
+        self.scans += 1
+        return super().keys()
 
     def get(self, key, default=None):
         self.gets.append(key)
@@ -731,6 +738,88 @@ def _tree(vfs):
     vfs.mkdir("/empty")
     for i in range(30):
         vfs.write(f"/d{i % 3}/f{i}.txt", b"x" * i)
+
+
+class TestTargetedMetadata:
+    @pytest.fixture
+    def state(self):
+        data = {}
+        writer = VirtualFS(data)
+        writer.mkdir("/project")
+        writer.write_many({f"/project/{i}": b"x" for i in range(100)})
+        return BatchingState(data)
+
+    @pytest.mark.parametrize(
+        "probe, path, expected",
+        [
+            ("isdir", "/project", True),
+            ("isdir", "/project/1", False),
+            ("exists", "/project", True),
+            ("exists", "/project/1", True),
+            ("isdir", "/", True),
+            ("exists", "/", True),
+        ],
+    )
+    def test_cold_lookup(self, state, probe, path, expected):
+        fs = VirtualFS(state)
+        assert getattr(fs, probe)(path) is expected
+        assert state.scans == 0
+        assert len(state.gets) + sum(map(len, state.batches)) <= 1
+
+    def test_first_overwrite(self, state):
+        fs = VirtualFS(state)
+        fs.chdir("/project")
+        fs.write("./1", b"changed")
+        assert state.scans == 0
+        assert len(state.gets) + sum(map(len, state.batches)) <= 3
+        assert fs.read("1") == b"changed"
+
+    def test_batch_reads_only_targets_and_parents(self, state):
+        fs = VirtualFS(state)
+        fs.write_many({"/project/1": b"a", "project/2": b"b", "project/3": b"c"})
+        assert state.scans == 0
+        assert len(state.batches) == 1
+        assert sorted(state.batches[0]) == sorted(
+            fs.metadata_key(path)
+            for path in ("project", "project/1", "project/2", "project/3")
+        )
+        assert not any(map(fs.is_metadata_key, state.gets))
+
+    def test_batch_misses_are_temporary_even_on_failure(self, state):
+        fs = VirtualFS(state)
+        with pytest.raises(IsADirectoryError):
+            fs.write_many({"new/a": b"a", "new/b": b"b", "project": b"oops"})
+        assert not fs.exists("new")
+        for i in range(100):
+            assert not fs.exists(f"missing/{i}")
+        assert None not in fs._meta_cache.values()
+
+    def test_new_files_share_a_batch_and_an_implicit_directory_scan(self, state):
+        fs = VirtualFS(state)
+        fs.write_many({f"implicit/{i}": b"x" for i in range(10)})
+        assert state.scans == 1
+        assert len(state.batches) == 1 and len(state.batches[0]) == 11
+        assert not any(map(fs.is_metadata_key, state.gets))
+        assert fs.isdir("implicit")
+
+    def test_legacy_directory_and_file(self):
+        state = BatchingState(
+            _legacy_state(
+                {"d": _entry(0, is_dir=True), "d/a": _entry(1)}, {"d/a": b"x"}
+            )
+        )
+        fs = VirtualFS(state)
+        fs.chdir("d")
+        assert fs.exists(".") and not fs.isdir("a")
+        assert state.scans == 0
+        assert not rows(state)
+
+    def test_legacy_relative_file_does_not_hide_an_implicit_directory(self):
+        state = _legacy_state({"a": _entry(1)}, {"workspace/a": b"x", "a/b": b"y"})
+        fs = VirtualFS(state)
+        assert fs.isdir("/a") and fs.exists("/a")
+        fs.chdir("/workspace")
+        assert fs.isfile("a") and not fs.isdir("a")
 
 
 class TestBatchedMetadataScan:
