@@ -12,6 +12,32 @@ import pytest
 from monkeyfs import VirtualFS, patch
 
 
+def test_overwrites_do_not_rescan_implicit_directories():
+    class CountingState(dict):
+        scans = 0
+
+        def keys(self):
+            self.scans += 1
+            return super().keys()
+
+    state = CountingState()
+    fs = VirtualFS(state)
+    fs.write_many({"a/b/c": b"first", "d/e": b"other"})
+    assert fs.isdir("a/b")
+    scans = state.scans
+
+    fs.write("a/b/c", b"new")
+    fs.write("d/e", b"!", mode="a")
+    assert fs.isdir("a/b") and fs.isdir("d")
+    assert state.scans == scans
+    assert fs.read("d/e") == b"other!"
+    assert fs.stat("a/b/c").size == 3
+
+    fs.remove("a/b/c")
+    assert not fs.isdir("a/b")
+    assert fs.isdir("d")
+
+
 class TestVFSMkdir:
     """Test VirtualFS.mkdir() functionality."""
 
