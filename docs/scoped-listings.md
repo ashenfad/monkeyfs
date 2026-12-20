@@ -1,62 +1,50 @@
-# Scoped listing prototype
+# Scoped directory listings
 
-Try both Python branches in a fresh environment with Git, uv, Python 3.13
-and Rust available. The package versions are unchanged.
-
-```sh
-git clone --branch prototype/ordered-key-index --single-branch https://github.com/ashenfad/kvgit.git
-git clone --branch prototype/scoped-listings --single-branch https://github.com/ashenfad/monkeyfs.git
-uv venv --python 3.13
-uv pip install ./kvgit ./monkeyfs pytest nontainer==0.33.0
-.venv/bin/python -m pytest -q kvgit/python/tests/test_prefix.py monkeyfs/tests/test_scoped_listing.py
-.venv/bin/python monkeyfs/tests/bench_scoped_listings.py --disk --sizes 100 1000 10000 --samples 5
-```
-
-Omit `--disk` to use memory. The benchmark creates temporary stores,
-lists one file under an explicit directory and varies the number of files
-elsewhere. It times each listing on a fresh Repo and worktree sharing
-the underlying backend. The filtered walk uses this branch with the persistent
-index off. The build includes its first walk. The indexed read reuses pages.
-Commit timings exclude staging. The first listing after a commit includes
-any index maintenance. Fork, merge and pinned snapshot assertions run too.
-
-For a live nontainer worktree, enable indexing on its repo before opening
-the session. Use a test store. The first scoped read can write cache records.
-
-```python
-from nontainer import Store
-
-with Store(memory=True) as store:
-    store.repo.key_index = True
-    with store.open("parent") as ws:
-        ws.files.write("src/a.py", b"pass")
-        assert ws.files.fs.list("src", recursive=True) == ["a.py"]
-        with ws.fork("child") as child:
-            child.files.write("src/b.py", b"pass")
-            assert child.files.fs.list("src") == ["a.py", "b.py"]
-            assert ws.files.fs.list("src") == ["a.py"]
-    store.repo.clear_key_index()
-```
+`VirtualFS.list()` and `list_detailed()` can ask the backing mapping for
+just the keys under a directory. Callers use the same filesystem API.
 
 ## Mapping contract
 
-`keys_with_prefix(*prefixes)` returns an iterable of all currently visible
-storage keys starting with any supplied prefix. Include pending writes and
-exclude deletions. The hook must return complete results. The return order
-does not matter. It receives encoded keys in both blob and metadata
-namespaces. Base32 can combine directory and child bits in its last digit,
-so MonkeyFS sends all completions of that digit together.
+An optional `keys_with_prefix(*prefixes)` method returns an iterable of
+all visible storage keys starting with any supplied prefix. The result
+includes pending writes and excludes deletions. It may be lazy and in
+any order. For example, a mapping with a sorted key set can seek to the
+start of each range and iterate until the prefix changes.
 
-Plain mappings still enumerate keys once for a scoped listing. Both paths
-filter before fetching metadata. A file blob supplies its name. Detailed
-listings additionally batch file metadata. A scoped result never becomes
-a global directory or metadata cache. The legacy single metadata table
-still has to be read as a whole when present.
+The prefixes are storage keys for file blobs and metadata rows. They
+encode the canonical directory path including its trailing slash, so
+listing `/src` excludes `/src-old`. A Base32 digit may include bits from
+both the directory and the child name. MonkeyFS sends every possible
+completion of that digit in a single call.
 
-The scope is `list` and `list_detailed`. Nonrecursive listings can still
-visit the entire selected subtree. Root listings, implicit-directory probes
-outside listing, and wrappers that hide the hook can still scan globally.
-For example, nontainer's frozen overlay does not forward the hook.
-See [kvgit's index notes](https://github.com/ashenfad/kvgit/blob/prototype/ordered-key-index/docs/ordered-index.md)
-for costs, compatibility and manual eviction. The prototype retains old
-key names until explicitly cleared, even after GC.
+Mappings without the method, including plain dictionaries, enumerate
+keys once per subtree listing. Both paths filter before fetching metadata.
+A blob supplies its file name. Rows without blobs may represent empty
+directories. Detailed listings also fetch metadata for the files they
+return, in a batch when the mapping supports `get_many`.
+
+A scoped result never populates the global directory or metadata cache.
+Root listings still enumerate the whole mapping, and a nonrecursive
+listing can visit the entire selected subtree. When present, the legacy
+single metadata table is read as a whole. A wrapper must forward the
+optional method to benefit from it.
+
+## Measuring a kvgit worktree
+
+With kvgit installed, run from this checkout.
+
+```sh
+PYTHONPATH=. python tests/bench_scoped_listings.py --disk --sizes 100 1000 10000 --samples 5
+```
+
+Omit `--disk` to use memory. The benchmark creates temporary stores with
+one file under `/src` and varies the number of unrelated files in `/other`.
+The CSV reports whether the installed worktree exposes the prefix hook.
+Run it with each kvgit version to compare the fallback with native ranges.
+
+The first listing uses a fresh repository and worktree. Later listings
+reuse that worktree. The edit cases use a separate warm worktree and
+time only the listing immediately after each commit. The script also
+checks pending writes, a pinned snapshot and a merge. With native kvgit
+ranges the first listing still builds the worktree's in-memory key set.
+No persistent index or configuration is required.
