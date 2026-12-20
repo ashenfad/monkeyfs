@@ -70,6 +70,14 @@ class _HostState(MutableMapping):
         with suspend():
             return list(self._state.keys())
 
+    def keys_with_prefix(self, *prefixes: str) -> list[str]:
+        # Consume lazy iterators while host interception is suspended too.
+        with suspend():
+            select = getattr(self._state, "keys_with_prefix", None)
+            if callable(select):
+                return list(select(*prefixes))
+            return [key for key in self._state.keys() if key.startswith(prefixes)]
+
     def get(self, key: str, default: Any = None) -> Any:
         with suspend():
             return self._state.get(key, default)
@@ -571,7 +579,7 @@ class VirtualFS:
         self._legacy_forget(self._normalize_path(path))
         self._meta_drop(canonical)
 
-    def _meta_all(self) -> dict[str, FileMetadata]:
+    def _meta_all(self, state_keys: list[str] | None = None) -> dict[str, FileMetadata]:
         """Every path's metadata: the rows, plus the legacy table for the rest.
 
         Scans the state, so callers that need one path should use
@@ -582,7 +590,9 @@ class VirtualFS:
             return self._all_meta
 
         rows: dict[str, FileMetadata] = {}
-        keys = [key for key in list(self._state.keys()) if self.is_metadata_key(key)]
+        if state_keys is None:
+            state_keys = self._state.keys()
+        keys = [key for key in state_keys if self.is_metadata_key(key)]
         found = self._read_many(keys)
         for key in keys:
             raw = found.get(key)
@@ -1037,81 +1047,112 @@ class VirtualFS:
         self._dir_cache = None
         self._current_size = None  # Will be recomputed on next access
 
-    def list(self, path: str = ".", recursive: bool = False) -> list[str]:
-        """List directory contents.
+    @classmethod
+    def _subtree_prefixes(cls, path: str) -> tuple[str, ...]:
+        """Blob and row prefixes for a canonical directory including its slash.
 
-        Returns children of the directory (files and subdirectories).
-        Directories are implicit (inferred from file paths).
-
-        Args:
-            path: Directory path to list.
-            recursive: If True, list all nested files and directories.
-
-        Returns:
-            List of file/directory names in the directory.
+        The last Base32 digit may include bits of the child's first byte.
+        Cover every possible completion of that digit in one request.
         """
-        # Validate before resolving (isfile/isdir resolve internally)
+        raw = path.encode()
+        encoded = base64.b32encode(raw).decode().rstrip("=")
+        pad = (-len(raw) * 8) % 5
+        stems = [encoded]
+        if pad:
+            alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+            start = alphabet.index(encoded[-1])
+            stems = [encoded[:-1] + c for c in alphabet[start : start + (1 << pad)]]
+        return tuple(
+            prefix + stem for prefix in (cls.PREFIX, cls.META_PREFIX) for stem in stems
+        )
+
+    def _listing(
+        self, path: str, recursive: bool, *, detailed: bool
+    ) -> tuple[list[str], set[str], dict[str, FileMetadata]]:
         if self.isfile(path):
             raise NotADirectoryError(f"Not a directory: '{path}'")
-        if not self.isdir(path):
-            raise FileNotFoundError(f"No such directory: '{path}'")
+        base = self._canonical_path(path)
+        prefix = "" if base == "/" else base + "/"
+        keys = (
+            self._state.keys_with_prefix(*self._subtree_prefixes(prefix))
+            if prefix
+            else self._state.keys()
+        )
+        files = set()
+        rows = set()
+        for key in keys:
+            if self._is_vfs_key(key):
+                name = self._decode_path(key).lstrip("/")
+                if name.startswith(prefix):
+                    files.add(name)
+            elif prefix and self.is_metadata_key(key):
+                try:
+                    name = self.path_for_metadata_key(key).lstrip("/")
+                except (TypeError, ValueError):
+                    continue
+                if name.startswith(prefix):
+                    rows.add(name)
 
-        # Resolve path against CWD first, then normalize
-        path = self.resolve_path(path)
+        # Checking isdir() here could build the global implicit directory
+        # cache. A descendant blob is already proof for an implicit parent.
+        if prefix and not files:
+            own = self._meta_at(base)
+            if own is None or not own.is_dir:
+                raise FileNotFoundError(f"No such directory: '{path}'")
 
-        # Adjust logic to match original list expectation (empty string for root)
-        if path == "." or path == "/":
-            path = ""
+        if not prefix:
+            metadata = self._meta_all(keys)
         else:
-            path = path + "/"
+            # A blob already supplies its name. Only detailed listings need
+            # its metadata. Rows without blobs may name empty directories.
+            wanted = rows - files
+            if detailed:
+                wanted.update(
+                    name for name in rows if recursive or "/" not in name[len(prefix) :]
+                )
+            metadata = {
+                name: meta
+                for name, meta in self._legacy().items()
+                if name.lstrip("/").startswith(prefix)
+            }
+            with self._batch_metadata(wanted):
+                for name in wanted:
+                    meta = self._meta_at(name)
+                    if meta is not None:
+                        metadata[name] = meta
 
-        results: set[str] = set()
-        for key in self._state.keys():
-            if not self._is_vfs_key(key):
-                continue
+        names: set[str] = set()
+        directories: set[str] = set()
 
-            file_path = self._decode_path(key)
-            file_path = file_path.lstrip("/")
+        def add(name: str, is_dir: bool) -> None:
+            rest = name[len(prefix) :]
+            if not rest:
+                return
+            if not recursive:
+                child, sep, _ = rest.partition("/")
+                names.add(child)
+                if sep or is_dir:
+                    directories.add(child)
+                return
+            names.add(rest)
+            if is_dir:
+                directories.add(rest)
+            parent = rest.rpartition("/")[0]
+            while parent and parent not in directories:
+                directories.add(parent)
+                names.add(parent)
+                parent = parent.rpartition("/")[0]
 
-            if path and not file_path.startswith(path):
-                continue
+        for name in files:
+            add(name, False)
+        for name, meta in metadata.items():
+            if meta.is_dir:
+                add(name.lstrip("/"), True)
+        return sorted(names), directories, metadata
 
-            # Get the remainder after the directory prefix
-            remainder = file_path[len(path) :]
-            if not remainder:
-                continue
-
-            if recursive:
-                # Add all intermediate directory parts too
-                parts = remainder.split("/")
-                for i in range(1, len(parts) + 1):
-                    results.add("/".join(parts[:i]))
-            else:
-                # Get immediate child (first path component)
-                if "/" in remainder:
-                    results.add(remainder.split("/")[0])  # Subdirectory
-                else:
-                    results.add(remainder)  # File
-
-        # Include explicit directories from their metadata rows
-        for dir_path, meta in self._meta_all().items():
-            if not meta.is_dir:
-                continue
-            dir_path = dir_path.lstrip("/")
-            if path and not dir_path.startswith(path):
-                continue
-            remainder = dir_path[len(path) :]
-            if not remainder:
-                continue
-            if recursive:
-                parts = remainder.split("/")
-                for i in range(1, len(parts) + 1):
-                    results.add("/".join(parts[:i]))
-            else:
-                child = remainder.split("/")[0]
-                results.add(child)
-
-        return sorted(results)
+    def list(self, path: str = ".", recursive: bool = False) -> list[str]:
+        """Sorted child names, including implicit and explicit directories."""
+        return self._listing(path, recursive, detailed=False)[0]
 
     def exists(self, path: str) -> bool:
         """Check if a file or directory exists.
@@ -1697,8 +1738,7 @@ class VirtualFS:
             >>> for f in files:
             ...     print(f"{f.name:20} {f.size:>10} {f.modified_at}")
         """
-        # Get file list from existing list() method
-        names = self.list(path, recursive=recursive)
+        names, directories, metadata = self._listing(path, recursive, detailed=True)
         user_prefix = path.rstrip("/")
 
         # Children are named relative to the queried directory, so the
@@ -1720,10 +1760,8 @@ class VirtualFS:
             basename = name.rsplit("/", 1)[-1]
             display = f"{user_prefix}/{name}" if user_prefix != "." else name
 
-            meta = self._meta_at(internal_path)
-
-            # Check if it's a directory
-            if self.isdir(absolute):
+            meta = metadata.get(internal_path)
+            if name in directories:
                 now = self._now_iso()
                 result.append(
                     FileInfo(
