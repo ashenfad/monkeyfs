@@ -1,4 +1,8 @@
-"""A cross-project prototype check. Run from an environment with both branches."""
+"""Compare first and repeated subtree listings with the installed kvgit.
+
+Run from the MonkeyFS checkout with PYTHONPATH=. and kvgit installed.
+See docs/scoped-listings.md for the workloads and optional prefix hook.
+"""
 
 import argparse
 import csv
@@ -15,55 +19,49 @@ from monkeyfs import VirtualFS
 
 
 def measure(db, n, samples):
-    """Time only the listing on a fresh worktree and Repo, reusing the backend."""
-    tree = Repo(db, key_index=True).worktree("main", create=True)
+    """Time only listings. Reuse the backend across fresh readers."""
+    tree = Repo(db).worktree("main", create=True)
     fs = VirtualFS(tree)
     fs.makedirs("/src")
     fs.makedirs("/other")
     fs.write("/src/a.py", b"pass")
     fs.write_many({f"/other/{i}.py": b"pass" for i in range(n)})
     tree.commit()
-    clock = perf_counter_ns
+    hook = callable(getattr(tree, "keys_with_prefix", None))
 
-    def listing(indexed, detailed=False):
-        reader = VirtualFS(Repo(db, key_index=indexed).worktree("main"))
-        start = clock()
-        rows = (reader.list_detailed if detailed else reader.list)(
-            "/src", recursive=True
-        )
-        ms = (clock() - start) / 1e6
-        assert [r.name for r in rows] == ["a.py"] if detailed else rows == ["a.py"]
+    def listing(reader, detailed=False):
+        op = reader.list_detailed if detailed else reader.list
+        start = perf_counter_ns()
+        rows = op("/src", recursive=True)
+        ms = (perf_counter_ns() - start) / 1e6
+        assert ([row.name for row in rows] if detailed else rows) == ["a.py"]
         return ms
 
     def report(label, values):
-        return [n, label, len(values), round(median(values), 3)]
+        return [n, hook, label, len(values), round(median(values), 4)]
 
-    scans, builds, indexed, details = [], [], [], []
+    first, repeat, details = [], [], []
     for _ in range(samples):
-        tree.repo.clear_key_index()
-        scans.append(listing(False))
-        builds.append(listing(True))
-        indexed.append(listing(True))
-        details.append(listing(True, detailed=True))
-    yield report("filtered walk", scans)
-    yield report("build + list", builds)
-    yield report("indexed list", indexed)
-    yield report("indexed details", details)
+        reader = VirtualFS(Repo(db).worktree("main"))
+        first.append(listing(reader))
+        repeat.append(listing(reader))
+        details.append(listing(reader, detailed=True))
+    yield report("first list", first)
+    yield report("repeat list", repeat)
+    yield report("repeat detailed", details)
 
+    listing(fs)
     for label in ("overwrite", "add", "remove"):
-        commits, first = [], []
+        times = []
         for i in range(samples):
             if label == "remove":
                 fs.remove(f"/other/new{i}")
             else:
                 name = "/src/a.py" if label == "overwrite" else f"/other/new{i}"
                 fs.write(name, str(i).encode())
-            start = clock()
             tree.commit()
-            commits.append((clock() - start) / 1e6)
-            first.append(listing(True))
-        yield report(label + " commit", commits)
-        yield report(label + " next list", first)
+            times.append(listing(fs))
+        yield report("list after " + label, times)
 
     # Check a pinned snapshot, uncommitted updates, and a merge.
     snapshot = tree.repo.snapshot(commit=tree.head)
@@ -88,7 +86,9 @@ def main():
     parser.add_argument("--disk", action="store_true")
     args = parser.parse_args()
     out = csv.writer(sys.stdout)
-    out.writerow(["unrelated_files", "operation", "samples", "median_ms"])
+    out.writerow(
+        ["unrelated_files", "prefix_hook", "operation", "samples", "median_ms"]
+    )
     for size in args.sizes:
         with TemporaryDirectory() as root:
             db = Disk(root) if args.disk else Memory()
