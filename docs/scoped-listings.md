@@ -29,6 +29,20 @@ listing can visit the entire selected subtree. When present, the legacy
 single metadata table is read as a whole. A wrapper must forward the
 optional method to benefit from it.
 
+## Implicit directory checks
+
+When a path has no metadata row, `isdir()` can ask the same hook for
+descendant file keys. The check includes the trailing slash, skips
+malformed keys and stops at the first matching blob on a lazy mapping.
+This also applies to missing-path checks in `exists()` and `write()`.
+A mapping that eagerly returns a list still builds its matching ranges
+before MonkeyFS checks the first key.
+
+A warm directory cache answers directly. Plain mappings and states with
+a legacy metadata table retain the full directory cache fallback.
+Multi-file `write_many()` calls share one scan when targets or parents
+need implicit discovery, avoiding a query per file.
+
 ## Measuring a kvgit worktree
 
 With kvgit installed, run from this checkout.

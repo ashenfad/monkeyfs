@@ -48,7 +48,7 @@ In-memory virtual filesystem. `state` is any `MutableMapping[str, bytes]` -- a p
 
 A state may also offer `get_many(*keys)`, returning a mapping of the keys that exist to their values -- kvgit worktrees do. A scan that reads many keys (the metadata behind `list()`, `list_detailed()`, directory checks and the size limit) then asks for them in one call, which over a networked store is one round trip instead of one per file. A mapping without it is read key by key, as before.
 
-A mapping can also implement `keys_with_prefix(*prefixes)` to let `list()` and `list_detailed()` enumerate a subtree directly. Plain mappings work unchanged. See [scoped listings](scoped-listings.md) for the mapping contract, fallback and benchmark.
+A mapping can also implement `keys_with_prefix(*prefixes)` to scope subtree listings and implicit directory checks to the requested path. Plain mappings work unchanged. See [scoped listings](scoped-listings.md) for the mapping contract, fallback and benchmark.
 
 ```python
 vfs = VirtualFS({})
