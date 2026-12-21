@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from monkeyfs import VirtualFS
+from monkeyfs import VirtualFS, current_fs, patch
 
 
 class Counted(dict):
@@ -13,6 +13,7 @@ class Counted(dict):
         self.scans = 0
         self.fetched = []
         self.selected = []
+        self.queries = []
 
     def keys(self):
         self.scans += 1
@@ -30,6 +31,7 @@ class Counted(dict):
 class Scoped(Counted):
     def keys_with_prefix(self, *prefixes):
         # Simulate a backend returning a lazy stream, recording its output.
+        self.queries.append(prefixes)
         for key in self:
             if key.startswith(prefixes):
                 self.selected.append(key)
@@ -141,3 +143,95 @@ def test_mutations_and_invalidation():
     VirtualFS(state).remove("/moved/b")
     fs.invalidate()
     assert fs.list("/moved") == ["empty"]
+
+
+def test_cold_checks_and_creates_use_only_the_requested_subtree():
+    state = Scoped(fixture_data(1000))
+    fs = VirtualFS(state)
+    fs.chdir("/src")
+    assert not fs.isdir("a.py")
+    assert fs.isdir("empty")
+    assert not state.queries
+    assert not fs.exists("new")
+    fs.write("new", b"a")
+    fs.write_many({"another": b"b"})
+    assert len(state.queries) == 3
+    assert not state.scans and not state.selected
+    assert fs.isdir("implicit")  # Earlier misses did not populate a partial cache.
+    assert state.selected == [fs._encode_path("implicit/z")]
+    assert not state.scans
+
+
+@pytest.mark.parametrize("name", ["a", "ab", "abc", "abcd", "abcde", "🐢", "中文"])
+def test_implicit_directory_requires_a_descendant_blob(name):
+    state = Scoped({})
+    fs = VirtualFS(state)
+    parent = f"/src/{name}"
+    blob = fs._encode_path(parent + "/火")
+    state[blob + "!"] = b"malformed"
+    state[fs.metadata_key(parent + "/火")] = b"row only"
+    state[fs._encode_path(parent + "er/child")] = b"sibling"
+    assert not fs.isdir(parent)
+    assert state.selected == [blob + "!"]
+    state[blob] = b"ok"
+    with pytest.raises(IsADirectoryError):
+        fs.write(parent, b"overwrite")
+    assert fs.read(parent + "/火") == b"ok"
+    del state[blob]
+    fs.invalidate()
+    fs.write(parent, b"ok")
+    assert fs.read(parent) == b"ok"
+    assert not state.scans
+
+
+def test_lazy_implicit_check_stops_under_suspension():
+    class Lazy(Scoped):
+        def keys_with_prefix(self, *prefixes):
+            assert current_fs.get() is None
+            yield from super().keys_with_prefix(*prefixes)
+            pytest.fail("consumed the rest of the iterator")
+
+    state = Lazy(fixture_data(0))
+    fs = VirtualFS(state)
+    with patch(fs):
+        assert fs.isdir("/src/implicit")
+        assert current_fs.get() is fs
+    assert not state.scans
+
+
+@pytest.mark.parametrize("mapping", [Scoped, Counted])
+def test_batch_shares_one_directory_scan_and_keeps_validation_atomic(mapping):
+    state = mapping(fixture_data(0))
+    fs = VirtualFS(state)
+    with pytest.raises(IsADirectoryError):
+        fs.write_many({"/new": b"x", "/src/implicit": b"no"})
+    assert not fs.exists("/new")  # failed batch leaves a warm directory cache
+    assert fs.isdir("/src/implicit")
+    assert state.scans == 1 and not state.queries
+    fs.invalidate()
+    fs.write_many({f"/new/{i}": b"x" for i in range(100)})
+    assert state.scans == 2 and not state.queries
+    assert fs.isdir("/new")
+
+
+def test_overwriting_siblings_shares_implicit_parent_discovery():
+    data = {}
+    files = {f"/implicit/{i}": b"x" for i in range(100)}
+    VirtualFS(data).write_many(files)
+    state = Scoped(data)
+    VirtualFS(state).write_many(files)
+    assert state.scans == 1 and not state.queries
+
+
+def test_relative_legacy_row_still_allows_implicit_detection():
+    state = Scoped({})
+    fs = VirtualFS(state)
+    state[fs.METADATA_KEY] = json.dumps(
+        {"a": dict(size=1, created_at="then", modified_at="then", is_dir=False)}
+    ).encode()
+    state[fs._encode_path("/work/a")] = b"x"
+    state[fs._encode_path("/a/b")] = b"y"
+    assert fs.isdir("/a")
+    fs.chdir("/work")
+    assert not fs.isdir("a")
+    assert state.scans == 1 and not state.queries

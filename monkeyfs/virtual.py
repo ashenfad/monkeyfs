@@ -7,7 +7,7 @@ import errno
 import io
 import json
 import os
-from collections.abc import Iterable, Iterator, MutableMapping
+from collections.abc import Callable, Iterable, Iterator, MutableMapping
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -77,6 +77,16 @@ class _HostState(MutableMapping):
             if callable(select):
                 return list(select(*prefixes))
             return [key for key in self._state.keys() if key.startswith(prefixes)]
+
+    def any_key_with_prefix(
+        self, prefixes: tuple[str, ...], matches: Callable[[str], bool]
+    ) -> bool | None:
+        """Stop at the first match. None lets the caller choose its fallback."""
+        with suspend():
+            select = getattr(self._state, "keys_with_prefix", None)
+            if not callable(select):
+                return None
+            return any(matches(key) for key in select(*prefixes))
 
     def get(self, key: str, default: Any = None) -> Any:
         with suspend():
@@ -1008,6 +1018,15 @@ class VirtualFS:
         batch = {self._canonical_path(path) for path in files}
         with self._batch_metadata(batch, parents=True):
             for normalized in batch:
+                # Share one scan across the batch if a target or its
+                # parent needs implicit discovery. Otherwise overwriting
+                # many siblings could enumerate their subtree each time.
+                if len(batch) > 1 and self._dir_cache is None:
+                    parent = normalized.rpartition("/")[0]
+                    if self._meta_at(normalized) is None or (
+                        parent and self._meta_at(parent) is None
+                    ):
+                        self._ensure_dir_cache()
                 self._refuse_file_at(normalized)
                 parts = normalized.split("/")
                 for depth in range(len(parts) - 1, 0, -1):
@@ -1048,8 +1067,10 @@ class VirtualFS:
         self._current_size = None  # Will be recomputed on next access
 
     @classmethod
-    def _subtree_prefixes(cls, path: str) -> tuple[str, ...]:
-        """Blob and row prefixes for a canonical directory including its slash.
+    def _subtree_prefixes(
+        cls, path: str, *, include_rows: bool = True
+    ) -> tuple[str, ...]:
+        """Storage prefixes for a canonical directory including its slash.
 
         The last Base32 digit may include bits of the child's first byte.
         Cover every possible completion of that digit in one request.
@@ -1062,9 +1083,8 @@ class VirtualFS:
             alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
             start = alphabet.index(encoded[-1])
             stems = [encoded[:-1] + c for c in alphabet[start : start + (1 << pad)]]
-        return tuple(
-            prefix + stem for prefix in (cls.PREFIX, cls.META_PREFIX) for stem in stems
-        )
+        namespaces = (cls.PREFIX, cls.META_PREFIX) if include_rows else (cls.PREFIX,)
+        return tuple(prefix + stem for prefix in namespaces for stem in stems)
 
     def _listing(
         self, path: str, recursive: bool, *, detailed: bool
@@ -1209,7 +1229,25 @@ class VirtualFS:
             if not self._legacy_table or self.isfile(path):
                 return False
 
-        # Fall back to implicit detection (for backward compatibility)
+        if self._dir_cache is None and not self._legacy_table:
+            # Only a descendant blob proves an implicit directory. Never
+            # populate the global cache from this partial view.
+            prefix = normalized + "/"
+
+            def descendant(key: str) -> bool:
+                if not self._is_vfs_key(key):
+                    return False
+                try:
+                    return self._decode_path(key).lstrip("/").startswith(prefix)
+                except (KeyError, ValueError, UnicodeDecodeError):
+                    return False
+
+            found = self._state.any_key_with_prefix(
+                self._subtree_prefixes(prefix, include_rows=False), descendant
+            )
+            if found is not None:
+                return found
+
         cache = self._ensure_dir_cache()
         return normalized in cache or (normalized + "/") in cache
 
