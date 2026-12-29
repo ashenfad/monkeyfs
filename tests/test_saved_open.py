@@ -15,6 +15,9 @@ import pytest
 
 from monkeyfs import IsolatedFS, VirtualFS, patch
 
+#: Python 3.10 and 3.11 have the filters only in their later releases.
+SAFELY = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+
 
 @pytest.fixture(params=["virtual", "isolated"])
 def fs(request, tmp_path):
@@ -53,7 +56,7 @@ def test_tarfile_uses_the_filesystem(fs, kind):
             _add(tar, "d/a.txt", b"one")
         with tarfile.open("t.tar") as tar:
             assert tar.getnames() == ["d/a.txt"]
-            tar.extractall("out", filter="data")
+            tar.extractall("out", **SAFELY)
         with open("out/d/a.txt") as f:
             assert f.read() == "one"
     assert fs.exists("t.tar")
@@ -108,6 +111,22 @@ def test_bz2_and_tokenize_leave_the_host_alone(host):
             tokenize.open(f"{host}/secret.py").read()
 
 
+def test_the_backport_of_tarfile_is_covered():
+    """Patches are installed once, so in a process of its own."""
+    code = """
+import builtins, sys, types
+backport = types.ModuleType("backports.tarfile")
+backport.bltn_open = builtins.open
+sys.modules["backports.tarfile"] = backport
+import monkeyfs
+with monkeyfs.patch(monkeyfs.VirtualFS({})):
+    pass
+assert backport.bltn_open is builtins.open
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+
+
 def test_the_host_keeps_its_files_outside_patch(host, tmp_path):
     with patch(VirtualFS({})):
         pass
@@ -136,7 +155,8 @@ with monkeyfs.patch(monkeyfs.VirtualFS({})):
 assert builtins.open is not real and io.open is not real
 for name, module in sorted(sys.modules.items()):
     # _io's own is left alone on purpose, and builtins keeps none
-    if name in ("__main__", "__mp_main__", "_io") or name.startswith("monkeyfs"):
+    # importing distutils can bring setuptools in, which isn't the subject
+    if name == "_io" or name.split(".")[0] not in sys.stdlib_module_names:
         continue
     for attr, value in list(getattr(module, "__dict__", {}).items()):
         if value is real:

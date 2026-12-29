@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.4] - 2026-12-29
 
 ### Security
-- **`tarfile`, `bz2` and `tokenize` open files through the active filesystem.** Each keeps the `open()` it saw when it was imported, so one imported before the first `patch()` went on opening the host's files: `tarfile.open(path, "w")` overwrote one, `bz2.open(path)` read one, and neither saw the filesystem's own files. `gzip`, `lzma` and `zipfile` were not affected.
+- **`tarfile`, `bz2` and `tokenize` open files through the active filesystem.** Each keeps the `open()` it saw when it was imported, so one imported before the first `patch()` went on opening the host's files: `tarfile.open(path, "w")` overwrote one, `bz2.open(path)` read one, and neither saw the filesystem's own files. `backports.tarfile` had the same fault and is covered. `gzip`, `lzma` and `zipfile` were not affected.
 
 ## [0.4.3] - 2026-12-28
 

@@ -154,11 +154,13 @@ def _exit_globals() -> None:
         _saved_globals.clear()
 
 
-#: Where the standard library says ``from builtins import open as ...``.
+#: Where the standard library says ``from builtins import open as ...``, and
+#: the copy of ``tarfile`` that setuptools brings to an older Python.
 _SAVED_OPEN = (
     ("bz2", "_builtin_open"),
     ("tarfile", "bltn_open"),
     ("tokenize", "_builtin_open"),
+    ("backports.tarfile", "bltn_open"),
 )
 
 
