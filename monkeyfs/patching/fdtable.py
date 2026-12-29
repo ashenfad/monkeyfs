@@ -11,6 +11,7 @@ import errno
 import io
 import os
 import posixpath
+import sys
 import threading
 import weakref
 from dataclasses import dataclass
@@ -353,6 +354,27 @@ def _write_back(vfd: VirtualFD) -> None:
         _in_vfs_operation.reset(token)
 
 
+def _refuse_native_caller() -> None:
+    """Raise ``io.UnsupportedOperation`` when Pillow asks for a descriptor.
+
+    Pillow hands ``fileno()`` to its C encoders, which write to the kernel's
+    descriptor of that number and fail with ``EBADF``. For a file that has
+    no descriptor it goes through ``write()`` instead, so it is told what
+    is true for its purpose. Other callers want the number for the patched
+    ``os`` calls, and nothing in the call says which kind is asking.
+    """
+    frame = sys._getframe(1)
+    while frame is not None:
+        name = frame.f_globals.get("__name__") or ""
+        # tempfile's wrappers pass the call on from a function of their own
+        package = name.partition(".")[0]
+        if package not in ("monkeyfs", "tempfile"):
+            if package == "PIL":
+                raise io.UnsupportedOperation("fileno")
+            return
+        frame = frame.f_back
+
+
 class VirtualFDRawIO(io.RawIOBase):
     """RawIOBase backed by a virtual fd's buffer.
 
@@ -394,6 +416,7 @@ class VirtualFDRawIO(io.RawIOBase):
         return self._vfd.buffer.tell()
 
     def fileno(self) -> int:
+        _refuse_native_caller()
         return self._fd
 
     def close(self) -> None:

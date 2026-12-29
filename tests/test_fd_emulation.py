@@ -1017,3 +1017,57 @@ class TestRealDescriptors:
         finally:
             os.close(fd)
         assert self._mode(host) == 0o600
+
+
+class TestPillow:
+    """Pillow's C encoders write to the kernel's descriptor, so it must not
+    be given one of ours."""
+
+    @pytest.fixture
+    def image(self):
+        return pytest.importorskip("PIL.Image").new("RGB", (40, 30), "red")
+
+    @pytest.mark.parametrize("ext", ["gif", "jpg", "bmp", "tiff", "ppm", "tga", "png"])
+    def test_save_and_load(self, image, ext):
+        from PIL import Image
+
+        vfs = VirtualFS({})
+        with patch(vfs):
+            image.save(f"/a.{ext}")
+            with open(f"/b.{ext}", "wb") as f:
+                image.save(f, format=Image.registered_extensions()[f".{ext}"])
+            with Image.open(f"/a.{ext}") as loaded:
+                loaded.load()
+                assert loaded.size == (40, 30)
+        assert vfs.read(f"/a.{ext}") == vfs.read(f"/b.{ext}") != b""
+
+    def test_pdf(self, image):
+        vfs = VirtualFS({})
+        with patch(vfs):
+            image.save("/a.pdf")
+        assert vfs.read("/a.pdf").startswith(b"%PDF")
+
+    def test_compressed_tiff(self, image):
+        from PIL import Image, features
+
+        if not features.check("libtiff"):
+            pytest.skip("Pillow was built without libtiff")
+        with patch(VirtualFS({})):
+            image.save("/a.tiff", compression="tiff_lzw")
+            with Image.open("/a.tiff") as loaded:
+                assert loaded.convert("RGB").getpixel((5, 5)) == (255, 0, 0)
+
+    def test_a_temporary_file(self, image):
+        with patch(VirtualFS({})):
+            with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
+                image.save(f, "JPEG")
+                f.seek(0)
+                assert f.read(2) == b"\xff\xd8"
+
+    def test_others_still_get_the_descriptor(self, image):
+        vfs = VirtualFS({})
+        with patch(vfs):
+            with open("/a.gif", "wb") as f:
+                image.save(f, "GIF")
+                os.fsync(f.fileno())
+                assert vfs.read("/a.gif").startswith(b"GIF8")

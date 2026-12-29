@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **The patched `open()` takes the builtin's arguments, by position or by keyword.** `open(path, mode="w")` raised `TypeError: got multiple values for argument 'mode'` on every filesystem, and `open(file=path)` was refused. `encoding`, `errors`, `newline` and `buffering` given by position were dropped, so on `IsolatedFS` `Path.write_text(text, encoding="latin-1")` wrote UTF-8.
+- **Pillow saves to a synthesized file again.** Since `fileno()` began to return a descriptor under `patch()`, Pillow's C encoders wrote to that number, and saving a GIF, JPEG, BMP, TIFF, PPM, TGA or PDF failed with `EBADF`. Pillow now gets `io.UnsupportedOperation` and writes through the file object. Other callers still get the descriptor.
+
 ## [0.4.2] - 2026-12-20
 
 ### Changed
