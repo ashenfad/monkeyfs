@@ -4,6 +4,7 @@ import asyncio
 import errno
 import io
 import os
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -2409,13 +2410,52 @@ class TestOpenArguments:
         with patch(Backend({})):
             with open("/a.txt", mode="w", encoding=None):
                 pass
-            # what pathlib passes for the default encoding
-            with open("/a.txt", "r", -1, "locale", None, None):
-                pass
             with open("/a.txt", newline=""):
                 pass
         assert calls == [
             ("/a.txt", "w", {}),
-            ("/a.txt", "r", {}),
             ("/a.txt", "r", {"newline": ""}),
         ]
+
+    @pytest.mark.parametrize("utf8_mode", ["0", "1"])
+    def test_locale_means_what_it_does_to_the_builtin(self, tmp_path, utf8_mode):
+        """Its meaning depends on the interpreter's mode, so ask a new one."""
+        script = """
+import io, sys
+from pathlib import Path
+from monkeyfs import IsolatedFS, VirtualFS, patch
+
+root = sys.argv[1]
+
+def write(open_, path):
+    try:
+        with open_(path, "w", encoding="locale") as f:
+            f.write("\\xe9")
+        return "written"
+    except UnicodeEncodeError:
+        return "refused"
+
+builtin = write(open, root + "/builtin")
+with patch(IsolatedFS(root)):
+    assert write(open, "open") == builtin
+    assert write(lambda p, *a, **k: Path(p).open(*a, **k), "path") == builtin
+
+told = []
+class Backend(VirtualFS):
+    def open(self, path, mode="r", **kwargs):
+        told.append(kwargs)
+        return super().open(path, mode)
+
+with patch(Backend({"unused": b""})):
+    Path("/a").open("w").close()
+assert told[0].get("encoding") != "locale", told
+"""
+        env = {**os.environ, "PYTHONUTF8": utf8_mode, "LC_ALL": "C"}
+        env["PYTHONCOERCECLOCALE"] = "0"
+        done = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 0, done.stderr
