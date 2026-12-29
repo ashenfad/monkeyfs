@@ -154,6 +154,14 @@ def _exit_globals() -> None:
         _saved_globals.clear()
 
 
+#: Where the standard library says ``from builtins import open as ...``.
+_SAVED_OPEN = (
+    ("bz2", "_builtin_open"),
+    ("tarfile", "bltn_open"),
+    ("tokenize", "_builtin_open"),
+)
+
+
 def install() -> None:
     """Install FS-aware patches to builtins and os module (idempotent, permanent).
 
@@ -176,6 +184,13 @@ def _apply_patches() -> None:
     # Note: _io.open is NOT patched — it's the C-level implementation that
     # CPython uses internally for sys.stdout, TextIOWrapper, pagers, etc.
     # Patching it breaks internal I/O machinery.
+
+    # Modules imported before this kept the open() they saw then. One imported
+    # later takes the patched one by itself.
+    for name, attr in _SAVED_OPEN:
+        module = sys.modules.get(name)
+        if getattr(module, attr, None) is _originals["open"]:
+            setattr(module, attr, _vfs_open)
 
     # Patch os module
     os.listdir = _vfs_listdir  # type: ignore[assignment]
