@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **`mmap.mmap` reads a file of the active filesystem.** `fileno()` on a file object monkeyfs built gives a number the kernel doesn't know, so mapping one failed with `EBADF`. Since 3.1 pandas maps any CSV of a few megabytes, and `pd.read_csv` failed on it. A mapping for reading, or a private one, now gets a copy of the file. One that would write to the file raises `PermissionError`.
+
 ## [0.4.4] - 2026-12-29
 
 ### Security

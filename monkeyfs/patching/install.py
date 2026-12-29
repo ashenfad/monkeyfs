@@ -2,6 +2,7 @@
 
 import builtins
 import io
+import mmap
 import os
 import pathlib
 import shutil
@@ -14,6 +15,7 @@ from typing import Any, Iterator
 
 from ..context import current_fs
 from .core import _fcntl_mod, _has_fcntl, _has_xattr, _originals
+from .mapping import mmap as _vfs_mmap
 from .patches import (
     _vfs_abspath,
     _vfs_access,
@@ -268,6 +270,9 @@ def _apply_patches() -> None:
         os.fchmod = _vfs_os_fchmod  # type: ignore[assignment]
     if hasattr(os, "fchown"):
         os.fchown = _vfs_os_fchown  # type: ignore[assignment]
+
+    # A descriptor from the table above, given to mmap
+    mmap.mmap = _vfs_mmap  # type: ignore[assignment, misc]
 
     # Patch pathlib.Path.touch
     Path.touch = _vfs_touch  # type: ignore[assignment]
