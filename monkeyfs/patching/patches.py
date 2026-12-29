@@ -5,6 +5,7 @@ import errno
 import operator
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -67,6 +68,12 @@ def _fspath_str(path: Any) -> str | None:
         return None
 
 
+# pathlib passes "locale" for an encoding the caller left out, and it then means
+# what leaving it out does. In UTF-8 mode it passes "utf-8" (from 3.11), and
+# "locale" is a caller asking for the locale's own encoding.
+_LOCALE_IS_THE_DEFAULT = not (sys.version_info >= (3, 11) and sys.flags.utf8_mode)
+
+
 def _vfs_open(
     file: Any,
     mode: str = "r",
@@ -87,12 +94,11 @@ def _vfs_open(
         return _originals["open"](path, *args)
 
     # What a backend's open() is told beyond the path and mode: only what the
-    # caller asked for, since a backend need not take the rest. pathlib spells
-    # the default encoding "locale".
+    # caller asked for, since a backend need not take the rest.
     kwargs: dict[str, Any] = {}
     if buffering != -1:
         kwargs["buffering"] = buffering
-    if encoding is not None and encoding != "locale":
+    if encoding is not None and not (encoding == "locale" and _LOCALE_IS_THE_DEFAULT):
         kwargs["encoding"] = encoding
     if errors is not None:
         kwargs["errors"] = errors
