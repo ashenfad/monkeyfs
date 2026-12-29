@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.3] - 2026-12-28
 
 ### Fixed
 - **The patched `open()` takes the builtin's arguments, by position or by keyword.** `open(path, mode="w")` raised `TypeError: got multiple values for argument 'mode'` on every filesystem, and `open(file=path)` was refused. `encoding`, `errors`, `newline` and `buffering` given by position were dropped, so on `IsolatedFS` `Path.write_text(text, encoding="latin-1")` wrote UTF-8.
