@@ -67,13 +67,39 @@ def _fspath_str(path: Any) -> str | None:
         return None
 
 
-def _vfs_open(path: Any, *args: Any, **kwargs: Any) -> Any:
-    """FileSystem-aware open() replacement."""
-    mode = args[0] if args else kwargs.get("mode", "r")
+def _vfs_open(
+    file: Any,
+    mode: str = "r",
+    buffering: int = -1,
+    encoding: str | None = None,
+    errors: str | None = None,
+    newline: str | None = None,
+    closefd: bool = True,
+    opener: Any = None,
+) -> Any:
+    """FileSystem-aware open() replacement, with the builtin's signature, so
+    that each argument means the same by position and by keyword."""
+    path = file
+    args = (mode, buffering, encoding, errors, newline, closefd, opener)
 
     # Recursion guard: if we're already in an FS operation, use original open
     if _in_vfs_operation.get():
-        return _originals["open"](path, *args, **kwargs)
+        return _originals["open"](path, *args)
+
+    # What a backend's open() is told beyond the path and mode: only what the
+    # caller asked for, since a backend need not take the rest. pathlib spells
+    # the default encoding "locale".
+    kwargs: dict[str, Any] = {}
+    if buffering != -1:
+        kwargs["buffering"] = buffering
+    if encoding is not None and encoding != "locale":
+        kwargs["encoding"] = encoding
+    if errors is not None:
+        kwargs["errors"] = errors
+    if newline is not None:
+        kwargs["newline"] = newline
+    if not closefd:
+        kwargs["closefd"] = closefd
 
     fs = current_fs.get()
 
@@ -86,8 +112,6 @@ def _vfs_open(path: Any, *args: Any, **kwargs: Any) -> Any:
 
     path_str = _fspath_str(path)
     if fs is not None and path_str is not None:
-        opener = kwargs.get("opener")
-
         # Opener path (NamedTemporaryFile): let opener call patched os.open
         if opener is not None:
             fd = opener(path_str, _mode_to_flags(mode))
@@ -100,7 +124,7 @@ def _vfs_open(path: Any, *args: Any, **kwargs: Any) -> Any:
                 return _wrap_virtual_fd(fd, mode, _fd_table, **wrap_kwargs)
             else:
                 # Real fd from opener, use original fdopen
-                handle = _originals["open"](fd, *args, **kwargs)
+                handle = _originals["open"](fd, *args[:-1])
                 _fd_table.adopt_real(fd, handle)
                 return handle
 
@@ -126,13 +150,13 @@ def _vfs_open(path: Any, *args: Any, **kwargs: Any) -> Any:
                 and _is_safe_system_path(path_str)
             ):
                 return _record_real_handle(
-                    _originals["open"](path, *args, **kwargs), None, path_str
+                    _originals["open"](path, *args), None, path_str
                 )
             raise
         finally:
             _in_vfs_operation.reset(token)
 
-    handle = _originals["open"](path, *args, **kwargs)
+    handle = _originals["open"](path, *args)
     if isinstance(path, int):
         _fd_table.adopt_real(path, handle)
     return handle

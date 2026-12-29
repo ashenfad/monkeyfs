@@ -2,6 +2,7 @@
 
 import asyncio
 import errno
+import io
 import os
 import sys
 import threading
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from monkeyfs import VirtualFS, patch
+from monkeyfs import IsolatedFS, VirtualFS, patch
 
 
 class TestPatchingBasics:
@@ -2339,3 +2340,82 @@ class TestRealpathStrict:
         )
         with pytest.raises(OSError):
             os.path.realpath(str(tmp_path / "nope" / "deeper"), strict=True)
+
+
+class TestOpenArguments:
+    """The patched open() takes the builtin's arguments, spelled either way."""
+
+    @pytest.fixture(params=["virtual", "isolated"])
+    def fs(self, request, tmp_path):
+        return VirtualFS({}) if request.param == "virtual" else IsolatedFS(tmp_path)
+
+    @pytest.mark.parametrize("opener", [open, io.open], ids=["open", "io.open"])
+    def test_keywords(self, fs, opener):
+        name = opener.__name__
+        with patch(fs):
+            opened = getattr(io, name)
+            with opened("a.txt", mode="w") as f:
+                f.write("one")
+            with opened(file="a.txt", mode="a", encoding="utf-8") as f:
+                f.write(" two")
+            with opened("a.txt", mode="r") as f:
+                assert f.read() == "one two"
+            with opened(file="a.txt", mode="rb") as f:
+                assert f.read() == b"one two"
+
+    def test_a_descriptor(self, fs):
+        with patch(fs):
+            with os.fdopen(os.open("a", os.O_CREAT | os.O_WRONLY), mode="wb") as f:
+                f.write(b"data")
+            with open(file=os.open("a", os.O_RDONLY), mode="rb") as f:
+                assert f.read() == b"data"
+
+    def test_a_safe_system_path(self):
+        with patch(VirtualFS({})):
+            with open(file=os.__file__, mode="r", encoding="utf-8") as f:
+                assert "import" in f.read()
+
+    def test_outside_a_filesystem(self, tmp_path):
+        with patch(VirtualFS({})):
+            pass
+        target = tmp_path / "a.txt"
+        with open(file=target, mode="w", encoding="latin-1") as f:
+            f.write("é")
+        assert target.read_bytes() == b"\xe9"
+
+    def test_an_unknown_keyword_is_refused(self, fs):
+        with patch(fs):
+            with pytest.raises(TypeError):
+                open("a.txt", mode="w", bogus=1)
+            assert not os.path.exists("a.txt")
+
+    def test_the_encoding_reaches_real_files_by_position(self, tmp_path):
+        with patch(IsolatedFS(tmp_path)):
+            with open("a.txt", "w", -1, "latin-1") as f:
+                f.write("é")
+            Path("b.txt").write_text("é", encoding="latin-1")
+            assert Path("b.txt").read_text(encoding="latin-1") == "é"
+        assert (tmp_path / "a.txt").read_bytes() == b"\xe9"
+        assert (tmp_path / "b.txt").read_bytes() == b"\xe9"
+
+    def test_a_backend_is_told_only_what_was_asked_for(self):
+        calls = []
+
+        class Backend(VirtualFS):
+            def open(self, path, mode="r", **kwargs):
+                calls.append((path, mode, kwargs))
+                return super().open(path, mode)
+
+        with patch(Backend({})):
+            with open("/a.txt", mode="w", encoding=None):
+                pass
+            # what pathlib passes for the default encoding
+            with open("/a.txt", "r", -1, "locale", None, None):
+                pass
+            with open("/a.txt", newline=""):
+                pass
+        assert calls == [
+            ("/a.txt", "w", {}),
+            ("/a.txt", "r", {}),
+            ("/a.txt", "r", {"newline": ""}),
+        ]

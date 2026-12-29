@@ -571,6 +571,7 @@ def _fileno(handle: Any) -> int:
     of those calls are patched, so there is no descriptor to give and
     this raises ``io.UnsupportedOperation``, as it always did. The same
     object returns the same number until ``os.close`` releases it.
+    Pillow, whose C code would write to the number, is refused one.
 
     The descriptor names the file through the filesystem the patched
     ``open()`` went through (its ``_route``), as an ``os.open``
@@ -581,11 +582,12 @@ def _fileno(handle: Any) -> int:
     descriptor.
     """
     from .context import current_fs
-    from .patching.fdtable import _fd_table
+    from .patching.fdtable import _fd_table, _refuse_native_caller
 
     route = getattr(handle, "_route", None)
     if current_fs.get() is None or route is None:
         raise io.UnsupportedOperation("fileno")
+    _refuse_native_caller()
     fd = getattr(handle, "_descriptor", None)
     if fd is not None:
         entry = _fd_table.get_handle(fd)

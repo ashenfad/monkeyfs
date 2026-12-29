@@ -39,6 +39,8 @@ dev = [
 ]
 test = [
     "pytest",
+    # test_fd_emulation.py saves images; undeclared, those tests skip
+    "pillow",
 ]
 
 [tool.ruff]
